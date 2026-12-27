@@ -1,0 +1,1284 @@
+0001   0000             ;*****************************************************************
+0002   0000             ;
+0003   0000             ;  RAP - JOLT Resident Assembler Program, 1.75K bytes
+0004   0000             ;  Super Jolt CP110 ROM version, $C900-$CFFF
+0005   0000             ;
+0006   0000             ;  *** BUG FIXED VERSION, NOT THE ORIGINAL ROM ***
+0007   0000             ;  See 'Fixes' below; the original is RAP.ASM.
+0008   0000             ;
+0009   0000             ;  Disassembled and commented from the ROM image (Super Jolt
+0010   0000             ;  mask ROM $C000-$CFFF: Tiny BASIC ends at $C8FF, RAP starts
+0011   0000             ;  at $C900). Labels and comments are not original.
+0012   0000             ;
+0013   0000             ;  Start: G C900 from DEMON. Page 0 must hold JMP RDT / JMP WRT
+0014   0000             ;  at $0000/$0003 (Super Jolt manual, section 5); RAP itself
+0015   0000             ;  calls the DEMON routines directly.
+0016   0000             ;
+0017   0000             ;  One-pass assembler. Source is read from the console (keyboard
+0018   0000             ;  or paper tape reader), the object code goes straight into RAM
+0019   0000             ;  at the .ORG address, the listing goes to the console.
+0020   0000             ;
+0021   0000             ;  Listing trick: before reading a line RAP prints 16 columns
+0022   0000             ;  (blanks, error flag, blank) and a LF only. The terminal echo
+0023   0000             ;  prints the source from column 16 on; after the CR RAP prints
+0024   0000             ;  address and object code in columns 0-15 of the same line.
+0025   0000             ;  At most three object bytes are printed per line.
+0026   0000             ;
+0027   0000             ;  Error flags: M multiply defined, S operand size / syntax,
+0028   0000             ;  O improper operand (addressing mode), U unknown opcode,
+0029   0000             ;  R branch out of range.
+0030   0000             ;
+0031   0000             ;  Line buffer: the stack page. S is reset to $FF for each line,
+0032   0000             ;  the characters are pushed with PHA and read back with
+0033   0000             ;  LDA (LINPTR),Y / DEC LINPTR from $01FF downward.
+0034   0000             ;
+0035   0000             ;  Symbol table: from the top of RAM downward, sorted, prefix
+0036   0000             ;  compressed. Each name byte holds a 6 bit character (ASCII
+0037   0000             ;  AND $3F) plus two flags:
+0038   0000             ;    bit 7  branch point, a later entry may back up to here
+0039   0000             ;    bit 6  first byte of an entry: back up to the last branch
+0040   0000             ;           point and replace the name from there
+0041   0000             ;  A name is followed by a type byte with bits 7 and 6 set:
+0042   0000             ;    $EE hi lo            defined symbol, value
+0043   0000             ;    $EF hi lo ... 0 0    undefined symbol, list of addresses
+0044   0000             ;                         that refer to it, ended by 0,0
+0045   0000             ;  The table ends with $7F ($3F while still empty), $FF,$FF.
+0046   0000             ;  The mnemonic table OPTAB uses the same format with a type
+0047   0000             ;  byte $C0+class and a one byte base opcode.
+0048   0000             ;
+0049   0000             ;  Forward references: the operand address is added to the list
+0050   0000             ;  of the undefined symbol, the object gets a placeholder byte
+0051   0000             ;  (0 = branch, 1 = byte, 2 = word). When the label is defined
+0052   0000             ;  the list is worked off and the object code is patched.
+0053   0000             ;
+0054   0000             ;  Fixes against the Super Jolt ROM (all in this file, marked FIX):
+0055   0000             ;  1 .RES adds the low bytes first (the carry was lost, a .RES
+0056   0000             ;    across a page gave a PC $100 too low).
+0057   0000             ;  2 Memory full test: stops when less than $17 bytes are free
+0058   0000             ;    (was inverted: stopped 256 bytes early, missed the last $17).
+0059   0000             ;  3 LABEL = value: forward references to LABEL get the value
+0060   0000             ;    (were patched with the address of the equate line). An
+0061   0000             ;    equate without a label or with 'M' is ignored (overwrote
+0062   0000             ;    the previous label).
+0063   0000             ;  4 Branches to a number work (target came from the last
+0064   0000             ;    symbol looked up).
+0065   0000             ;  5 LDA/STA/... zp,Y with a zero page value use abs,Y (gave 'O'
+0066   0000             ;    and a zp,X opcode); LDX/STX keep zp,Y.
+0067   0000             ;  6 #value > 255 gives 'S' (high byte dropped silently).
+0068   0000             ;  7 .END with an empty symbol table prints nothing (garbage).
+0069   0000             ;  8 A label alone on a line: no more '00 U' and stray character.
+0070   0000             ;  9 Some unknown opcodes (sorted near the end of OPTAB, like a line
+0071   0000             ;    with only 12345) shifted the RAM until RAP crashed: LOOKUP
+0072   0000             ;    inserts unknown opcodes in OPTAB, and the insert ran past the
+0073   0000             ;    end of the table in ROM. INSBYT does nothing in ROM now.
+0074   0000             ;  10 LABEL =5 (no space after =) works. It gave 'U' and left the
+0075   0000             ;    label half defined, which garbled the symbol table.
+0076   0000             ;  11 .BYTE 'TEXT',0 stores the 0: everything after a string was
+0077   0000             ;    ignored.
+0078   0000             ;  Room for this came from dead code and patch space; OPTAB
+0079   0000             ;  moved to the end of the ROM ($CF0A-$CFFF, searched from $D000).
+0080   0000             ;  Still as in the original: the operand of = must be defined
+0081   0000             ;  before (an undefined symbol there corrupts the table), forward
+0082   0000             ;  referenced zero page labels assemble as absolute.
+0083   0000             ;
+0084   0000             ;  Build: ptasm -65 RAPFIX.ASM RAPFIX.HEX
+0085   0000             ;         ptasm -65 -b RAPFIX.ASM RAPFIX.BIN
+0086   0000             ;
+0087   0000             ;*****************************************************************
+0088   0000             ;
+0089   0000             ; DEMON (TIM 6530-004) entry points and I/O used by RAP.
+0090   0000             ; Names as in the official TIM source (MP0-MP3 = $7000-$73FF);
+0091   0000             ; addresses checked against tim.asm assembled at $7000.
+0092   0000             ;
+0093   0000             MPB     .EQU    $6E02        ;6530 port B: serial I/O; bit 2 GOTDAT,
+0094   0000                                          ;used by RAP as reader on/off control
+0095   0000             ZTMP    .EQU    $70D9        ;clear TMP0,X/TMP0+1,X
+0096   0000             CADD    .EQU    $727C        ;add A to TMP4/TMP4+1 (checksum add)
+0097   0000             CRLF    .EQU    $728A        ;CR, LF and CR delay
+0098   0000             CRLFX   .EQU    CRLF+4       ;no TIM label: the JSR WRTWO in CRLF,
+0099   0000                                          ;write X, then A, then CR delay
+0100   0000             WROA    .EQU    $729A        ;write TMP0+1/TMP0 as 4 hex digits
+0101   0000             WROB    .EQU    $72B1        ;write A as 2 hex digits
+0102   0000             WRT     .EQU    $72C6        ;write character in A (also WROC)
+0103   0000             RDT     .EQU    $72E9        ;read character into A (also RDOC)
+0104   0000             SPAC2   .EQU    $7374        ;write 2 spaces
+0105   0000             SPACE   .EQU    $7377        ;write a space
+0106   0000             INCTMP  .EQU    $7397        ;increment TMP0/TMP0+1 (sets WRAP $E4
+0107   0000                                          ;on wrap around $FFFF, RAP's MARK)
+0108   0000             MEMSIZ  .EQU    $C8E2        ;size RAM, in the Tiny BASIC half
+0109   0000             ;
+0110   0000             ; TIM page zero cells that RAP shares with the DEMON routines
+0111   0000             ;
+0112   0000             TMP0    .EQU    $EE          ;WROA prints it, INCTMP increments it
+0113   0000             TMP4    .EQU    $F2          ;CADD adds to it
+0114   0000             ;
+0115   0000             ; RAP page zero. RAP also uses $F0-$FF, where TIM keeps TMP2,
+0116   0000             ; TMP6 and the saved registers (PCL $F6 ... TMPC2 $FF); a BRK
+0117   0000             ; back to DEMON saves the registers again.
+0118   0000             ;
+0119   0000             RAMPTR  .EQU    $D0          ;pointer for MEMSIZ (lo)
+0120   0000             SYMTOP  .EQU    $D1          ;page above RAM = top of symbols
+0121   0000             TEMP    .EQU    $DD          ;scratch
+0122   0000             TYPSAV  .EQU    $DE          ;type byte while skipping an entry
+0123   0000             LABPTR  .EQU    $DF          ;value of label on this line (DF/E0)
+0124   0000             ERRFLG  .EQU    $E1          ;error flag for listing (' ' = none)
+0125   0000             BYTCNT  .EQU    $E2          ;object bytes still to list
+0126   0000             MARK    .EQU    $E4          ;flag bits for a table insert
+0127   0000             CLASS   .EQU    $E5          ;opcode class, JMP (CLASS) vector lo
+0128   0000             OPCODE  .EQU    $E6          ;opcode being built, vector hi
+0129   0000             FWDREF  .EQU    $ED          ;<>0: operand was a forward ref
+0130   0000             PCL     .EQU    TMP0         ;location counter lo
+0131   0000             PCH     .EQU    TMP0+1       ;location counter hi
+0132   0000             NAMPTR  .EQU    $F0          ;name buffer pointer $01xx (F0/F1)
+0133   0000             VALL    .EQU    TMP4         ;operand value lo
+0134   0000             VALH    .EQU    TMP4+1       ;operand value hi, base opcode
+0135   0000             SAVPTR  .EQU    $F4          ;saved table pointer (F4/F5)
+0136   0000             TBLPTR  .EQU    $F6          ;table pointer (F6/F7)
+0137   0000             STKSAV  .EQU    $F8          ;saved S during lookup, counter
+0138   0000             DEPTH   .EQU    $F9          ;depth of table byte in lookup
+0139   0000             FLAGS   .EQU    $FA          ;flags for a new entry
+0140   0000             CHR6    .EQU    $FB          ;current name character, 6 bit
+0141   0000             XSAV    .EQU    $FC          ;saved X, ref pointer lo (FC/FD)
+0142   0000             CHAR    .EQU    $FD          ;last character read from line
+0143   0000             LINPTR  .EQU    $FE          ;line pointer $01xx (FE/FF)
+0144   0000             
+0145   C900                     .ORG    $C900
+0146   C900             
+0147   C900             ; --------------------------------------------------------------
+0148   C900             ;  RAP  cold start
+0149   C900             ;  MEMSIZ ($C8E2, in the Tiny BASIC part of the ROM) writes A to
+0150   C900             ;  $xx00 of each page from $0200 up until the read back fails,
+0151   C900             ;  leaves SYMTOP = last RAM page, stores $3F in its last byte and
+0152   C900             ;  returns Y = $FF. ($C8F9 is a second entry that starts the
+0153   C900             ;  test at $1000; nothing calls it.)
+0154   C900             ; --------------------------------------------------------------
+0155   C900 20 8A 72    RAP     JSR     CRLF
+0156   C903 20 D9 70            JSR     ZTMP         ;X = 0 after CRLF: PC = 0
+0157   C906 86 F0               STX     NAMPTR       ;name buffer lo
+0158   C908 A9 20               LDA     #$20
+0159   C90A D8                  CLD
+0160   C90B 85 E1               STA     ERRFLG       ;no error
+0161   C90D E8                  INX                  ;X = 1
+0162   C90E 86 FF               STX     LINPTR+1     ;line pointer hi: page 1
+0163   C910 86 F1               STX     NAMPTR+1     ;name buffer hi: page 1
+0164   C912 20 E2 C8            JSR     MEMSIZ       ;size RAM, Y = $FF
+0165   C915 A9 FF               LDA     #$FF         ;empty symbol table:
+0166   C917 88                  DEY                  ;$3F (end), $FF, $FF
+0167   C918 91 D0               STA     (RAMPTR),Y
+0168   C91A 88                  DEY
+0169   C91B 91 D0               STA     (RAMPTR),Y
+0170   C91D E6 D1               INC     SYMTOP       ;SYMTOP = page above RAM
+0171   C91F             
+0172   C91F             ; --------------------------------------------------------------
+0173   C91F             ;  NEWLIN  start a new listing line: 14 blanks, then SPACES
+0174   C91F             ;  SPACES  X blanks, error flag, blank, LF (no CR), then LINEND
+0175   C91F             ; --------------------------------------------------------------
+0176   C91F A2 0E       NEWLIN  LDX     #$0E
+0177   C921 20 77 73    SPACES  JSR     SPACE
+0178   C924 CA                  DEX
+0179   C925 D0 FA               BNE     SPACES
+0180   C927 A5 E1               LDA     ERRFLG       ;error flag
+0181   C929 20 C6 72            JSR     WRT
+0182   C92C 20 77 73            JSR     SPACE
+0183   C92F A9 0A               LDA     #$0A         ;LF only
+0184   C931 4C AE CE            JMP     LINEND       ;check memory, read line
+0185   C934             
+0186   C934             ; --------------------------------------------------------------
+0187   C934             ;  XOFF    send DC3 and toggle the reader control bit
+0188   C934             ;  RDRCTL  send A (DC1/DC3) and toggle the reader control bit
+0189   C934             ; --------------------------------------------------------------
+0190   C934 A9 13       XOFF    LDA     #$13         ;DC3
+0191   C936 20 C6 72    RDRCTL  JSR     WRT
+0192   C939 AD 02 6E            LDA     MPB
+0193   C93C 49 04               EOR     #$04         ;toggle bit 2 (GOTDAT)
+0194   C93E 8D 02 6E            STA     MPB
+0195   C941 60                  RTS
+0196   C942             
+0197   C942             ; --------------------------------------------------------------
+0198   C942             ;  SKPSYM  (part of LOOKUP) skip the value of a symbol entry:
+0199   C942             ;  two value bytes, and the reference list if type bit 0 is set
+0200   C942             ; --------------------------------------------------------------
+0201   C942 B1 F6       SKPSYM  LDA     (TBLPTR),Y   ;type byte
+0202   C944 85 DE               STA     TYPSAV
+0203   C946 20 24 CB            JSR     DECPTR       ;skip value hi
+0204   C949 20 24 CB            JSR     DECPTR       ;skip value lo
+0205   C94C A5 DE               LDA     TYPSAV
+0206   C94E 20 2F CB            JSR     SKPREF       ;skip references
+0207   C951 4C 2C CD            JMP     LOOKS1       ;fetch next entry
+0208   C954             
+0209   C954             ; --------------------------------------------------------------
+0210   C954             ;  DOLINE  assemble the line in the buffer
+0211   C954             ; --------------------------------------------------------------
+0212   C954 A9 03       DOLINE  LDA     #$03         ;max 3 object bytes listed
+0213   C956 85 E2               STA     BYTCNT
+0214   C958 A9 00               LDA     #$00         ;FIX 3: no label yet
+0215   C95A 85 E0               STA     LABPTR+1
+0216   C95C 20 FA CA            JSR     GETCH        ;first character
+0217   C95F F0 5C               BEQ     OPFLD        ;blank: no label
+0218   C961 20 F3 CA            JSR     ISEOL        ;';' or CR?
+0219   C964 F0 2E       LABEOL  BEQ     ENDLIN       ;yes: comment/empty line
+0220   C966 20 D2 CC            JSR     SYMLUK       ;label: find/insert it
+0221   C969 C9 0F               CMP     #$0F         ;new (undefined)?
+0222   C96B F0 06               BEQ     DEFLAB
+0223   C96D A9 4D               LDA     #$4D         ;no: 'M' multiply defined
+0224   C96F 85 E1               STA     ERRFLG
+0225   C971 D0 08               BNE     MLAB         ;always, the label is ignored
+0226   C973             
+0227   C973             ;  DEFLAB  remember the label entry for '='. FIX 3: unless the
+0228   C973             ;  opcode is '=', define it now (DEFRES: type $EF -> $EE, patch
+0229   C973             ;  all forward references, value = PC); for '=' PSEQU does it
+0230   C973             ;  with the value. Continues in OPFLD after its SKIPSP.
+0231   C973             ;  MLAB    (also for 'M') FIX 8: a label alone on a line ends
+0232   C973             ;  with CR, which NXTNAM has already read: do not read on
+0233   C973             ;  (gave '00 U' and a stray character).
+0234   C973 A5 F6       DEFLAB  LDA     TBLPTR       ;LABPTR -> entry
+0235   C975 85 DF               STA     LABPTR
+0236   C977 A5 F7               LDA     TBLPTR+1
+0237   C979 85 E0               STA     LABPTR+1
+0238   C97B A5 FD       MLAB    LDA     CHAR         ;FIX 8: name ended by CR?
+0239   C97D C9 0D               CMP     #$0D         ;(then Z=1, A=CR: end of
+0240   C97F F0 03               BEQ     DEFLB0       ;line, do not read on)
+0241   C981 20 EE CA            JSR     SKIPSP       ;opcode field
+0242   C984 08          DEFLB0  PHP                  ;keep Z (end of line)
+0243   C985 C9 3D               CMP     #$3D         ;'='
+0244   C987 F0 07               BEQ     DEFLB1
+0245   C989 A6 E0               LDX     LABPTR+1     ;no label ('M')?
+0246   C98B F0 03               BEQ     DEFLB1
+0247   C98D 20 70 CE            JSR     DEFRES       ;define, value = PC
+0248   C990 28          DEFLB1  PLP
+0249   C991 4C C0 C9            JMP     OPFLD1
+0250   C994 4C F4 CE    ENDLIN  JMP     CRPAD        ;CR and blank listing line
+0251   C997             
+0252   C997             ; --------------------------------------------------------------
+0253   C997             ;  DELREF  remove 2 bytes at TBLPTR from the symbol table
+0254   C997             ;  DELBYT  remove 1 byte: move the table up until $FF,$FF
+0255   C997             ;          returns Y = 1
+0256   C997             ; --------------------------------------------------------------
+0257   C997 20 9A C9    DELREF  JSR     DELBYT
+0258   C99A 20 AF CD    DELBYT  JSR     SAVTBL
+0259   C99D A0 01               LDY     #$01
+0260   C99F B1 F6               LDA     (TBLPTR),Y
+0261   C9A1 AA                  TAX
+0262   C9A2 88                  DEY
+0263   C9A3 B1 F6               LDA     (TBLPTR),Y
+0264   C9A5 C9 FF       DELB1   CMP     #$FF
+0265   C9A7 D0 03               BNE     DELB2
+0266   C9A9 E8                  INX
+0267   C9AA F0 0B               BEQ     DELB3
+0268   C9AC C8          DELB2   INY                  ;move byte up
+0269   C9AD 91 F6               STA     (TBLPTR),Y
+0270   C9AF AA                  TAX
+0271   C9B0 88                  DEY
+0272   C9B1 20 24 CB            JSR     DECPTR
+0273   C9B4 4C A5 C9            JMP     DELB1
+0274   C9B7 20 B8 CD    DELB3   JSR     RESTBL       ;restore TBLPTR
+0275   C9BA A0 01               LDY     #$01
+0276   C9BC 60                  RTS
+0277   C9BD             
+0278   C9BD             ; --------------------------------------------------------------
+0279   C9BD             ;  OPFLD   opcode field: print PC, look up the mnemonic in OPTAB
+0280   C9BD             ;          ($D000 downward), dispatch on its class
+0281   C9BD             ; --------------------------------------------------------------
+0282   C9BD 20 EE CA    OPFLD   JSR     SKIPSP       ;skip blanks
+0283   C9C0 F0 A2       OPFLD1  BEQ     LABEOL       ;nothing: label only line
+0284   C9C2 20 9A 72            JSR     WROA         ;print location
+0285   C9C5 20 74 73            JSR     SPAC2
+0286   C9C8 A5 FD               LDA     CHAR         ;FIX 10: '=' is not in OPTAB,
+0287   C9CA C9 3D               CMP     #$3D         ;a space after it is not needed
+0288   C9CC D0 03               BNE     OPFLD2
+0289   C9CE 4C 74 CB            JMP     PSEQU
+0290   C9D1 84 F6       OPFLD2  STY     TBLPTR       ;TBLPTR = $D000
+0291   C9D3 A9 D0               LDA     #$D0         ;OPTAB moved to the end
+0292   C9D5 85 F7               STA     TBLPTR+1
+0293   C9D7 20 D5 CC            JSR     LOOKUP       ;class in A, base in VALH
+0294   C9DA C9 0F               CMP     #$0F         ;not found?
+0295   C9DC D0 06               BNE     DISPAT
+0296   C9DE A9 55               LDA     #$55         ;'U' unknown opcode,
+0297   C9E0 85 E1               STA     ERRFLG
+0298   C9E2 A9 1E               LDA     #$1E         ;treat as implied (C=1)
+0299   C9E4 85 E5       DISPAT  STA     CLASS        ;class
+0300   C9E6 A6 F3               LDX     VALH
+0301   C9E8 86 E6               STX     OPCODE       ;base opcode
+0302   C9EA E9 17               SBC     #$17         ;C=1: class-$17
+0303   C9EC 30 0F               BMI     OPERND       ;instruction with operand
+0304   C9EE 0A                  ASL     A            ;pseudo op / branch / implied
+0305   C9EF AA                  TAX
+0306   C9F0 BD 40 CB            LDA     PSVEC,X
+0307   C9F3 85 E5               STA     CLASS
+0308   C9F5 BD 41 CB            LDA     PSVEC+1,X
+0309   C9F8 85 E6               STA     OPCODE
+0310   C9FA 6C E5 00            JMP     (CLASS)      ;to PSxxxx handler
+0311   C9FD             
+0312   C9FD             ; --------------------------------------------------------------
+0313   C9FD             ;  OPERND  parse the operand, X = addressing mode:
+0314   C9FD             ;    1 A     2 #     3 (abs)  4 (zp),Y  5 (zp,X)
+0315   C9FD             ;    6 zp    7 abs   8 zp,X   9 abs,X  10 zp,Y  11 abs,Y
+0316   C9FD             ;  zp/abs is decided by the value (VALH = 0: zero page)
+0317   C9FD             ; --------------------------------------------------------------
+0318   C9FD A2 01       OPERND  LDX     #$01
+0319   C9FF 20 EE CA            JSR     SKIPSP
+0320   CA02 C9 41               CMP     #$41         ;'A'
+0321   CA04 D0 09               BNE     OPND2
+0322   CA06 B1 FE               LDA     (LINPTR),Y   ;next character
+0323   CA08 20 9A CD            JSR     NAMCHR
+0324   CA0B B0 76               BCS     MKOPC        ;not a name: accumulator
+0325   CA0D A5 FD               LDA     CHAR         ;name starting with A
+0326   CA0F E8          OPND2   INX
+0327   CA10 C9 23               CMP     #$23         ;'#'
+0328   CA12 D0 11               BNE     OPND3
+0329   CA14 20 4A CC            JSR     GETVAL
+0330   CA17 A5 F3               LDA     VALH         ;FIX 6: more than 8 bits?
+0331   CA19 F0 68               BEQ     MKOPC
+0332   CA1B A5 ED               LDA     FWDREF       ;forward reference is fine
+0333   CA1D D0 64               BNE     MKOPC
+0334   CA1F A9 53       ERRS    LDA     #$53         ;'S' operand size/syntax
+0335   CA21 85 E1               STA     ERRFLG
+0336   CA23 D0 5E               BNE     MKOPC
+0337   CA25 E8          OPND3   INX
+0338   CA26 C9 28               CMP     #$28         ;'('
+0339   CA28 D0 2D               BNE     OPND6
+0340   CA2A 20 4A CC            JSR     GETVAL
+0341   CA2D A5 FD               LDA     CHAR
+0342   CA2F C9 29               CMP     #$29         ;')'
+0343   CA31 D0 13               BNE     OPND5
+0344   CA33 20 FA CA            JSR     GETCH
+0345   CA36 C9 2C               CMP     #$2C         ;',' ?
+0346   CA38 D0 49               BNE     MKOPC        ;no: (abs)
+0347   CA3A E8                  INX
+0348   CA3B 20 FA CA            JSR     GETCH
+0349   CA3E E9 59               SBC     #$59         ;'Y', high byte 0
+0350   CA40 05 F3               ORA     VALH
+0351   CA42 D0 DB               BNE     ERRS
+0352   CA44 F0 3D               BEQ     MKOPC
+0353   CA46 E8          OPND5   INX                  ;mode 5
+0354   CA47 E8                  INX
+0355   CA48 C9 2C               CMP     #$2C         ;',' ?
+0356   CA4A D0 D3               BNE     ERRS
+0357   CA4C 20 FA CA            JSR     GETCH
+0358   CA4F E9 58               SBC     #$58         ;'X', high byte 0 (')' not checked)
+0359   CA51 05 F3               ORA     VALH
+0360   CA53 D0 CA               BNE     ERRS
+0361   CA55 F0 2C               BEQ     MKOPC
+0362   CA57 E8          OPND6   INX
+0363   CA58 E8                  INX
+0364   CA59 E8                  INX
+0365   CA5A 20 4D CC            JSR     VALUE        ;value, first char in A
+0366   CA5D A5 FD               LDA     CHAR
+0367   CA5F C9 2C               CMP     #$2C         ;',' ?
+0368   CA61 D0 0F               BNE     OPNDZA
+0369   CA63 E8                  INX                  ;zp,X
+0370   CA64 E8                  INX
+0371   CA65 20 FA CA            JSR     GETCH
+0372   CA68 C9 58               CMP     #$58         ;'X'
+0373   CA6A F0 06               BEQ     OPNDZA
+0374   CA6C E8                  INX                  ;zp,Y
+0375   CA6D E8                  INX
+0376   CA6E C9 59               CMP     #$59         ;'Y'
+0377   CA70 D0 AD               BNE     ERRS
+0378   CA72 A5 F3       OPNDZA  LDA     VALH         ;page zero?
+0379   CA74 D0 0C               BNE     OPNDAB
+0380   CA76 E0 0A               CPX     #$0A         ;FIX 5: zp,Y exists
+0381   CA78 D0 09               BNE     MKOPC        ;for LDX and STX only,
+0382   CA7A A5 E5               LDA     CLASS        ;the others use abs,Y
+0383   CA7C E9 09               SBC     #$09         ;C=1: class 9 LDX,
+0384   CA7E C9 02               CMP     #$02         ;class $0A STX
+0385   CA80 90 01               BCC     MKOPC
+0386   CA82 E8          OPNDAB  INX                  ;absolute form
+0387   CA83             
+0388   CA83             ;  MKOPC   opcode = base + MODOFS(mode) (+1 for modes 8-11),
+0389   CA83             ;  check the mode bit in MODOK for this class, else 'O'
+0390   CA83 A5 E5       MKOPC   LDA     CLASS
+0391   CA85 0A                  ASL     A            ;Y = 2*class
+0392   CA86 A8                  TAY
+0393   CA87 E0 08               CPX     #$08         ;indexed modes
+0394   CA89 90 01               BCC     MKOPC1
+0395   CA8B C8                  INY                  ;second permission byte
+0396   CA8C BD 68 CB    MKOPC1  LDA     MODOFS,X     ;offset for the mode
+0397   CA8F 65 E6               ADC     OPCODE       ;C=1 adds 1 for modes 8-11
+0398   CA91 85 E6               STA     OPCODE
+0399   CA93 8A                  TXA                  ;save mode
+0400   CA94 48                  PHA
+0401   CA95 29 07               AND     #$07         ;mode AND 7
+0402   CA97 AA                  TAX
+0403   CA98 B9 4E CB            LDA     MODOK-2,Y
+0404   CA9B 2A          MODBIT  ROL     A            ;shift mode bit into C
+0405   CA9C CA                  DEX
+0406   CA9D 10 FC               BPL     MODBIT
+0407   CA9F B0 04               BCS     FIXOPC       ;allowed
+0408   CAA1 A9 4F               LDA     #$4F         ;'O' improper operand
+0409   CAA3 85 E1               STA     ERRFLG
+0410   CAA5             
+0411   CAA5             ;  FIXOPC  the computed opcode is wrong for CPX/CPY/LDX/LDY #
+0412   CAA5             ;  and LDX abs,Y: replace it. Pair 6 ($E0 -> $BD) is only met
+0413   CAA5             ;  by an operand that already got 'O'.
+0414   CAA5 A5 E6       FIXOPC  LDA     OPCODE
+0415   CAA7 A2 06               LDX     #$06
+0416   CAA9 DD B2 CA    FIXOP1  CMP     BADOPC-1,X
+0417   CAAC F0 0F               BEQ     FIXOP2
+0418   CAAE CA                  DEX
+0419   CAAF D0 F8               BNE     FIXOP1
+0420   CAB1 F0 0D               BEQ     STOPC        ;not found
+0421   CAB3 E8          BADOPC  .BYTE   $E8          ;$E8 -> $E0 CPX #
+0422   CAB4 C8                  .BYTE   $C8          ;$C8 -> $C0 CPY #
+0423   CAB5 AA                  .BYTE   $AA          ;$AA -> $A2 LDX #
+0424   CAB6 BA                  .BYTE   $BA          ;$BA -> $BE LDX abs,Y
+0425   CAB7 A8                  .BYTE   $A8          ;$A8 -> $A0 LDY #
+0426   CAB8 E0 C0 A2 BE GOODOP  .BYTE   $E0,$C0,$A2,$BE,$A0 ;new 1-5; $E0 is also bad 6, new 6 = $BD
+0426   CABC A0
+0427   CABD BD B7 CA    FIXOP2  LDA     GOODOP-1,X   ;replacement opcode
+0428   CAC0             
+0429   CAC0             ;  STOPC   store and list the opcode, then 0, 1 or 2 operand
+0430   CAC0             ;  bytes
+0431   CAC0 20 03 CC    STOPC   JSR     STOBYT
+0432   CAC3 20 77 73            JSR     SPACE
+0433   CAC6 68                  PLA                  ;mode
+0434   CAC7 C9 01               CMP     #$01         ;accumulator?
+0435   CAC9 F0 16               BEQ     PADLIN       ;no operand bytes
+0436   CACB C9 05               CMP     #$05         ;(zp,X)?
+0437   CACD D0 02               BNE     STOPC1
+0438   CACF A9 00               LDA     #$00         ;one byte
+0439   CAD1 A2 01       STOPC1  LDX     #$01
+0440   CAD3 29 01               AND     #$01         ;odd mode: 2 bytes
+0441   CAD5 48                  PHA
+0442   CAD6 20 59 CE            JSR     OPBYTS       ;store lo (or placeholder)
+0443   CAD9 68                  PLA
+0444   CADA F0 05               BEQ     PADLIN       ;one byte only
+0445   CADC A5 F3               LDA     VALH         ;high byte
+0446   CADE 20 03 CC    STOLST  JSR     STOBYT
+0447   CAE1             
+0448   CAE1             ;  PADLIN  pad to the error column (2*BYTCNT+1 blanks), next line
+0449   CAE1 A5 E2       PADLIN  LDA     BYTCNT
+0450   CAE3 10 02               BPL     PADLN1
+0451   CAE5 A9 00               LDA     #$00
+0452   CAE7 0A          PADLN1  ASL     A
+0453   CAE8 69 01               ADC     #$01
+0454   CAEA AA                  TAX
+0455   CAEB 4C 21 C9            JMP     SPACES
+0456   CAEE             
+0457   CAEE             ; --------------------------------------------------------------
+0458   CAEE             ;  SKIPSP  next non blank character; Z=1 if ';' or CR
+0459   CAEE             ;  ISEOL   Z=1 if A is ';' or CR
+0460   CAEE             ;  GETCH   next character from the line buffer (read downward)
+0461   CAEE             ;          into A and CHAR, Z=1 if blank
+0462   CAEE             ; --------------------------------------------------------------
+0463   CAEE 20 FA CA    SKIPSP  JSR     GETCH
+0464   CAF1 F0 FB               BEQ     SKIPSP
+0465   CAF3 C9 3B       ISEOL   CMP     #$3B         ;';'
+0466   CAF5 F0 02               BEQ     ISEOL1
+0467   CAF7 C9 0D               CMP     #$0D         ;CR
+0468   CAF9 60          ISEOL1  RTS
+0469   CAFA A0 00       GETCH   LDY     #$00
+0470   CAFC B1 FE               LDA     (LINPTR),Y   ;buffer $01FF downward
+0471   CAFE C6 FE               DEC     LINPTR
+0472   CB00 85 FD               STA     CHAR
+0473   CB02 C9 20               CMP     #$20
+0474   CB04 60          GETCH1  RTS
+0475   CB05             
+0476   CB05             ; --------------------------------------------------------------
+0477   CB05             ;  INSBYT  insert A at TBLPTR, move the rest of the table down
+0478   CB05             ;          until $FF,$FF; TBLPTR moves to the next lower byte
+0479   CB05             ;          FIX 9: not when TBLPTR is in OPTAB (ROM, $8000 or up)
+0480   CB05             ; --------------------------------------------------------------
+0481   CB05 AA          INSBYT  TAX
+0482   CB06 20 AF CD            JSR     SAVTBL       ;N = bit 7 of TBLPTR+1
+0483   CB09 30 F9               BMI     GETCH1       ;FIX 9: in ROM, no insert
+0484   CB0B 8A                  TXA
+0485   CB0C AA          INSB1   TAX
+0486   CB0D B1 F6               LDA     (TBLPTR),Y
+0487   CB0F 48                  PHA
+0488   CB10 8A                  TXA
+0489   CB11 91 F6               STA     (TBLPTR),Y
+0490   CB13 20 24 CB            JSR     DECPTR
+0491   CB16 68                  PLA
+0492   CB17 E0 FF               CPX     #$FF         ;end: $FF,$FF moved?
+0493   CB19 D0 F1               BNE     INSB1
+0494   CB1B C9 FF               CMP     #$FF
+0495   CB1D D0 ED               BNE     INSB1
+0496   CB1F 91 F6               STA     (TBLPTR),Y
+0497   CB21 20 B8 CD            JSR     RESTBL
+0498   CB24             
+0499   CB24             ; --------------------------------------------------------------
+0500   CB24             ;  DECPTR  TBLPTR = TBLPTR-1, A = (TBLPTR)   (Y = 0)
+0501   CB24             ; --------------------------------------------------------------
+0502   CB24 A5 F6       DECPTR  LDA     TBLPTR
+0503   CB26 D0 02               BNE     DECPT1
+0504   CB28 C6 F7               DEC     TBLPTR+1
+0505   CB2A C6 F6       DECPT1  DEC     TBLPTR
+0506   CB2C B1 F6               LDA     (TBLPTR),Y
+0507   CB2E 60                  RTS
+0508   CB2F             
+0509   CB2F             ;  SKPREF  A = type; bit 0 set: skip address pairs up to 0,0
+0510   CB2F 29 01       SKPREF  AND     #$01
+0511   CB31 F0 0C               BEQ     SKPRF2
+0512   CB33 20 24 CB    SKPRF1  JSR     DECPTR
+0513   CB36 85 DD               STA     TEMP
+0514   CB38 20 24 CB            JSR     DECPTR
+0515   CB3B 05 DD               ORA     TEMP
+0516   CB3D D0 F4               BNE     SKPRF1
+0517   CB3F 60          SKPRF2  RTS
+0518   CB40             
+0519   CB40             ; --------------------------------------------------------------
+0520   CB40             ;  PSVEC   handlers for class $17-$1E
+0521   CB40             ; --------------------------------------------------------------
+0522   CB40 2F CE BE CB PSVEC   .WORD   PSEND,PSWORD,PSBYTE,PSBRAN ;.END .WORD .BYTE branch
+0522   CB44 D7 CB 11 CC
+0523   CB48 74 CB B0 CB         .WORD   PSEQU,PSORG,PSRES,PSIMPL ;(=) .ORG .RES implied
+0523   CB4C 9D CB E5 CB
+0524   CB50             
+0525   CB50             ;  MODOK   allowed addressing modes, 2 bytes per class $01-$0C,
+0526   CB50             ;  bit 7 of the first byte = mode 0 (read as MODOK-2+2*class)
+0527   CB50 2F D0       MODOK   .BYTE   $2F,$D0      ;$01 ALU   # (z),Y (z,X) z a z,X a,X a,Y
+0528   CB52 43 C0               .BYTE   $43,$C0      ;$02 shift A z a z,X a,X
+0529   CB54 03 00               .BYTE   $03,$00      ;$03 BIT   z a
+0530   CB56 23 C0               .BYTE   $23,$C0      ;$04 LDY   # z a z,X a,X
+0531   CB58 23 00               .BYTE   $23,$00      ;$05 CPX/Y # z a
+0532   CB5A 03 C0               .BYTE   $03,$C0      ;$06 DEC   z a z,X a,X
+0533   CB5C 11 00               .BYTE   $11,$00      ;$07 JMP   (a) a
+0534   CB5E 01 00               .BYTE   $01,$00      ;$08 JSR   a
+0535   CB60 23 30               .BYTE   $23,$30      ;$09 LDX   # z a z,Y a,Y
+0536   CB62 03 20               .BYTE   $03,$20      ;$0A STX   z a z,Y
+0537   CB64 0F D0               .BYTE   $0F,$D0      ;$0B STA   (z),Y (z,X) z a z,X a,X a,Y
+0538   CB66 03 80               .BYTE   $03,$80      ;$0C STY   z a z,X
+0539   CB68             
+0540   CB68             ;  MODOFS  offset added to the base opcode per mode
+0541   CB68 00          MODOFS  .BYTE   $00          ;mode 0  not used
+0542   CB69 08                  .BYTE   $08          ;mode 1  A
+0543   CB6A 08                  .BYTE   $08          ;mode 2  #
+0544   CB6B 2C                  .BYTE   $2C          ;mode 3  (abs)
+0545   CB6C 10                  .BYTE   $10          ;mode 4  (zp),Y
+0546   CB6D 00                  .BYTE   $00          ;mode 5  (zp,X)
+0547   CB6E 04                  .BYTE   $04          ;mode 6  zp
+0548   CB6F 0C                  .BYTE   $0C          ;mode 7  abs
+0549   CB70 13                  .BYTE   $13          ;mode 8  zp,X  +1
+0550   CB71 1B                  .BYTE   $1B          ;mode 9  abs,X +1
+0551   CB72 13                  .BYTE   $13          ;mode 10 zp,Y  +1
+0552   CB73 17                  .BYTE   $17          ;mode 11 abs,Y +1
+0553   CB74             
+0554   CB74             ; --------------------------------------------------------------
+0555   CB74             ;  PSEQU   LABEL = value. FIX 3: define the label now, with
+0556   CB74             ;          PC = value, so its forward references get the value.
+0557   CB74             ;          No label (or 'M'): ignored.
+0558   CB74             ; --------------------------------------------------------------
+0559   CB74 A5 E0       PSEQU   LDA     LABPTR+1     ;label on this line?
+0560   CB76 F0 59               BEQ     PSDONE
+0561   CB78 20 4A CC            JSR     GETVAL
+0562   CB7B A5 EE               LDA     PCL          ;save PC
+0563   CB7D 48                  PHA
+0564   CB7E A5 EF               LDA     PCH
+0565   CB80 48                  PHA
+0566   CB81 A5 F2               LDA     VALL         ;PC = value
+0567   CB83 85 EE               STA     PCL
+0568   CB85 A5 F3               LDA     VALH
+0569   CB87 85 EF               STA     PCH
+0570   CB89 A5 DF               LDA     LABPTR       ;TBLPTR -> label entry
+0571   CB8B 85 F6               STA     TBLPTR
+0572   CB8D A5 E0               LDA     LABPTR+1
+0573   CB8F 85 F7               STA     TBLPTR+1
+0574   CB91 20 70 CE            JSR     DEFRES       ;define and resolve
+0575   CB94 68                  PLA                  ;restore PC
+0576   CB95 85 EF               STA     PCH
+0577   CB97 68                  PLA
+0578   CB98 85 EE               STA     PCL
+0579   CB9A 4C D1 CB            JMP     PSDONE
+0580   CB9D             
+0581   CB9D             ;  PSRES   .RES n: PC = PC + n  (FIX 1: low byte first)
+0582   CB9D 20 4A CC    PSRES   JSR     GETVAL
+0583   CBA0 18                  CLC
+0584   CBA1 A5 EE               LDA     PCL
+0585   CBA3 65 F2               ADC     VALL
+0586   CBA5 85 EE               STA     PCL
+0587   CBA7 A5 EF               LDA     PCH
+0588   CBA9 65 F3               ADC     VALH
+0589   CBAB 85 EF               STA     PCH
+0590   CBAD 4C D1 CB            JMP     PSDONE
+0591   CBB0             
+0592   CBB0             ;  PSORG   .ORG value: PC = value
+0593   CBB0 20 4A CC    PSORG   JSR     GETVAL
+0594   CBB3 A5 F2               LDA     VALL
+0595   CBB5 85 EE               STA     PCL
+0596   CBB7 A5 F3               LDA     VALH
+0597   CBB9 85 EF               STA     PCH
+0598   CBBB 4C D1 CB            JMP     PSDONE
+0599   CBBE             
+0600   CBBE             ;  PSWORD  .WORD value,value,...  (low byte first)
+0601   CBBE 20 4A CC    PSWORD  JSR     GETVAL
+0602   CBC1 A9 02               LDA     #$02         ;size 2
+0603   CBC3 20 5D CE            JSR     STOVAL       ;store lo or placeholder
+0604   CBC6 A5 F3               LDA     VALH
+0605   CBC8 20 03 CC            JSR     STOBYT
+0606   CBCB A5 FD               LDA     CHAR
+0607   CBCD C9 2C               CMP     #$2C         ;',' : more
+0608   CBCF F0 ED               BEQ     PSWORD
+0609   CBD1 20 77 73    PSDONE  JSR     SPACE        ;end of a pseudo op line: blank,
+0610   CBD4 4C E1 CA            JMP     PADLIN       ;pad, next line
+0611   CBD7             
+0612   CBD7             ;  PSBYTE  .BYTE value,'string',...
+0613   CBD7             ;  PSIMPL  implied: store the base opcode
+0614   CBD7 20 EE CA    PSBYTE  JSR     SKIPSP
+0615   CBDA C9 27               CMP     #$27         ;string?
+0616   CBDC F0 15               BEQ     PSSTR1
+0617   CBDE 20 4D CC            JSR     VALUE
+0618   CBE1 A9 01               LDA     #$01         ;size 1
+0619   CBE3 D0 04               BNE     PSBYT1       ;always
+0620   CBE5 A5 F3       PSIMPL  LDA     VALH         ;opcode
+0621   CBE7 85 F2               STA     VALL
+0622   CBE9 20 5D CE    PSBYT1  JSR     STOVAL       ;store
+0623   CBEC A5 FD               LDA     CHAR
+0624   CBEE D0 0D               BNE     PSBYT2       ;always
+0625   CBF0 20 03 CC    PSSTR   JSR     STOBYT       ;store string character
+0626   CBF3 20 FA CA    PSSTR1  JSR     GETCH        ;next character
+0627   CBF6 C9 27               CMP     #$27         ;closing quote?
+0628   CBF8 D0 F6               BNE     PSSTR
+0629   CBFA 20 FA CA            JSR     GETCH        ;FIX 11: character behind it, was
+0630   CBFD C9 2C       PSBYT2  CMP     #$2C         ;missing. ',': next item
+0631   CBFF F0 D6               BEQ     PSBYTE
+0632   CC01 D0 CE               BNE     PSDONE
+0633   CC03             
+0634   CC03             ; --------------------------------------------------------------
+0635   CC03             ;  STOBYT  store A at PC, PC = PC+1, list it if still room
+0636   CC03             ; --------------------------------------------------------------
+0637   CC03 A2 00       STOBYT  LDX     #$00
+0638   CC05 81 EE               STA     (PCL,X)
+0639   CC07 20 97 73            JSR     INCTMP
+0640   CC0A C6 E2               DEC     BYTCNT
+0641   CC0C 30 3B               BMI     RTS1
+0642   CC0E 4C B1 72            JMP     WROB
+0643   CC11             
+0644   CC11             ; --------------------------------------------------------------
+0645   CC11             ;  PSBRAN  branch: opcode, then the offset to a label
+0646   CC11             ;  A = $A0 after GETVAL means forward reference
+0647   CC11             ;  FIX 4: target from VALL/VALH, so numbers work too
+0648   CC11             ; --------------------------------------------------------------
+0649   CC11 A5 F3       PSBRAN  LDA     VALH         ;base opcode
+0650   CC13 20 03 CC            JSR     STOBYT
+0651   CC16 20 77 73            JSR     SPACE
+0652   CC19 20 4A CC            JSR     GETVAL
+0653   CC1C 38                  SEC
+0654   CC1D E9 A0               SBC     #$A0         ;Z=1: forward reference
+0655   CC1F 4C 4D CE            JMP     BRANCH
+0656   CC22             
+0657   CC22             ;  ADDREF  forward reference: add PC to the reference list of
+0658   CC22             ;  the symbol just inserted/found, set FWDREF, VALH = PCH
+0659   CC22 E6 F6       ADDREF  INC     TBLPTR       ;TBLPTR -> byte after the type
+0660   CC24 D0 10               BNE     ADDRF2
+0661   CC26 F0 0C               BEQ     ADDRF1
+0662   CC28             
+0663   CC28             ;  STOLOC  store PC (PCH, PCL) at TBLPTR+1/TBLPTR
+0664   CC28 A0 01       STOLOC  LDY     #$01
+0665   CC2A B9 EE 00    STOLC1  LDA     PCL,Y
+0666   CC2D 91 F6               STA     (TBLPTR),Y
+0667   CC2F 88                  DEY
+0668   CC30 F0 F8               BEQ     STOLC1
+0669   CC32 C8                  INY
+0670   CC33 60                  RTS
+0671   CC34 E6 F7       ADDRF1  INC     TBLPTR+1
+0672   CC36 A5 EF       ADDRF2  LDA     PCH          ;placeholder high byte
+0673   CC38 85 F3               STA     VALH
+0674   CC3A 20 05 CB            JSR     INSBYT       ;insert PCH
+0675   CC3D A5 EE               LDA     PCL
+0676   CC3F 20 05 CB            JSR     INSBYT       ;insert PCL
+0677   CC42 20 B8 CD            JSR     RESTBL
+0678   CC45             
+0679   CC45 A9 A0               LDA     #$A0         ;FWDREF = $A0, also returned
+0680   CC47 85 ED               STA     FWDREF       ;in A (PSBRAN tests it)
+0681   CC49 60          RTS1    RTS                  ;(was self modifying code)
+0682   CC4A             
+0683   CC4A             ; --------------------------------------------------------------
+0684   CC4A             ;  GETVAL  skip blanks, then VALUE
+0685   CC4A             ;  VALUE   A = first character. $hex, 'c, decimal or a symbol.
+0686   CC4A             ;          Result in VALL/VALH; X is preserved.
+0687   CC4A             ;          Undefined symbol: ADDREF, FWDREF <> 0
+0688   CC4A             ; --------------------------------------------------------------
+0689   CC4A 20 EE CA    GETVAL  JSR     SKIPSP
+0690   CC4D 86 FC       VALUE   STX     XSAV
+0691   CC4F C9 24               CMP     #$24         ;'$' hex
+0692   CC51 F0 2E               BEQ     HEXVAL
+0693   CC53 C9 27               CMP     #$27         ;''' character
+0694   CC55 F0 14               BEQ     QUOTE
+0695   CC57 20 9E CC            JSR     ISDIG0       ;clears FWDREF
+0696   CC5A B0 12               BCS     DECVAL       ;decimal
+0697   CC5C 69 30               ADC     #$30         ;back to the character
+0698   CC5E 20 D2 CC            JSR     SYMLUK       ;symbol
+0699   CC61 C9 0F               CMP     #$0F         ;undefined?
+0700   CC63 D0 03               BNE     VALEND
+0701   CC65 20 22 CC            JSR     ADDREF
+0702   CC68 A6 FC       VALEND  LDX     XSAV
+0703   CC6A 60                  RTS
+0704   CC6B 20 FA CA    QUOTE   JSR     GETCH        ;character value
+0705   CC6E 85 F2       DECVAL  STA     VALL
+0706   CC70 84 F3               STY     VALH
+0707   CC72 20 FA CA    DECLP   JSR     GETCH
+0708   CC75 20 9E CC            JSR     ISDIG0       ;digit?
+0709   CC78 90 EE               BCC     VALEND
+0710   CC7A A0 09               LDY     #$09         ;value*10 + digit
+0711   CC7C 20 AF CC            JSR     MULADD
+0712   CC7F 10 F1               BPL     DECLP
+0713   CC81 84 F2       HEXVAL  STY     VALL         ;Y = 0
+0714   CC83 84 F3               STY     VALH
+0715   CC85 20 FA CA    HEXLP   JSR     GETCH
+0716   CC88 20 9E CC            JSR     ISDIG0
+0717   CC8B B0 0A               BCS     HEXDIG       ;0-9
+0718   CC8D E9 10               SBC     #$10         ;'A'-'F' -> 0-5
+0719   CC8F 90 D7               BCC     VALEND
+0720   CC91 C9 06               CMP     #$06
+0721   CC93 B0 D3               BCS     VALEND
+0722   CC95 69 0A               ADC     #$0A         ;10-15
+0723   CC97 A0 0F       HEXDIG  LDY     #$0F
+0724   CC99 20 AF CC            JSR     MULADD       ;value*16 + digit
+0725   CC9C 10 E7               BPL     HEXLP
+0726   CC9E             
+0727   CC9E             ;  ISDIG0  clear FWDREF, then ISDIG
+0728   CC9E             ;  ISDIG   A = A-'0', C=1 if it was '0'-'9'
+0729   CC9E A2 00       ISDIG0  LDX     #$00
+0730   CCA0 86 ED               STX     FWDREF
+0731   CCA2 38          ISDIG   SEC
+0732   CCA3 E9 30               SBC     #$30
+0733   CCA5 90 06               BCC     ISDIG1
+0734   CCA7 C9 0A               CMP     #$0A
+0735   CCA9 B0 02               BCS     ISDIG1
+0736   CCAB 38                  SEC
+0737   CCAC 60                  RTS
+0738   CCAD 18          ISDIG1  CLC
+0739   CCAE 60                  RTS
+0740   CCAF             
+0741   CCAF             ;  MULADD  VALL/VALH = VALL/VALH * (Y+1) + A
+0742   CCAF 48          MULADD  PHA
+0743   CCB0 84 F8               STY     STKSAV
+0744   CCB2 A6 F2               LDX     VALL
+0745   CCB4 A4 F3               LDY     VALH
+0746   CCB6 18          MULAD1  CLC
+0747   CCB7 8A                  TXA
+0748   CCB8 65 F2               ADC     VALL
+0749   CCBA 85 F2               STA     VALL
+0750   CCBC 98                  TYA
+0751   CCBD 65 F3               ADC     VALH
+0752   CCBF 85 F3               STA     VALH
+0753   CCC1 C6 F8               DEC     STKSAV
+0754   CCC3 D0 F1               BNE     MULAD1
+0755   CCC5 68                  PLA
+0756   CCC6 4C 7C 72            JMP     CADD
+0757   CCC9             
+0758   CCC9             ; --------------------------------------------------------------
+0759   CCC9             ;  TOSYM   TBLPTR = SYMTOP*256 (top of symbol table), A = SYMTOP,
+0760   CCC9             ;          Y = 0
+0761   CCC9             ;  SYMLUK  look up / insert the name at the line pointer in the
+0762   CCC9             ;          symbol table, then LOOKUP
+0763   CCC9             ; --------------------------------------------------------------
+0764   CCC9 A0 00       TOSYM   LDY     #$00
+0765   CCCB 84 F6               STY     TBLPTR
+0766   CCCD A5 D1               LDA     SYMTOP
+0767   CCCF 85 F7               STA     TBLPTR+1
+0768   CCD1 60                  RTS
+0769   CCD2 20 C9 CC    SYMLUK  JSR     TOSYM
+0770   CCD5             
+0771   CCD5             ; --------------------------------------------------------------
+0772   CCD5             ;  LOOKUP  search the name at CHAR/the line pointer in the table
+0773   CCD5             ;          that ends below TBLPTR (symbols or OPTAB). Not found:
+0774   CCD5             ;          insert it as undefined ($EF,0,0) at its sorted place.
+0775   CCD5             ;  out:    A = type AND $1F ($0E defined, $0F new/undefined,
+0776   CCD5             ;          class for OPTAB), VALH/VALL = value, TBLPTR -> value.
+0777   CCD5             ;          Not a name: A = $1E.
+0778   CCD5             ;  The stack holds the depths of the branch points passed;
+0779   CCD5             ;  X = characters matched, DEPTH = depth of the table byte.
+0780   CCD5             ; --------------------------------------------------------------
+0781   CCD5 A5 FD       LOOKUP  LDA     CHAR
+0782   CCD7 20 9A CD            JSR     NAMCHR
+0783   CCDA 90 03               BCC     LOOK1
+0784   CCDC A9 1E               LDA     #$1E         ;not a name character
+0785   CCDE 60                  RTS
+0786   CCDF BA          LOOK1   TSX                  ;save S
+0787   CCE0 86 F8               STX     STKSAV
+0788   CCE2 A9 00               LDA     #$00
+0789   CCE4 48                  PHA                  ;depth 0 marker
+0790   CCE5 85 F9               STA     DEPTH
+0791   CCE7 85 FA               STA     FLAGS
+0792   CCE9 85 E4               STA     MARK
+0793   CCEB A2 01               LDX     #$01         ;X = matched + 1
+0794   CCED 20 24 CB            JSR     DECPTR
+0795   CCF0 E6 F9       LOOKLP  INC     DEPTH
+0796   CCF2 B1 F6               LDA     (TBLPTR),Y
+0797   CCF4 2A                  ROL     A            ;bit 7 -> C, bit 6 -> N
+0798   CCF5 10 03               BPL     LOOK2
+0799   CCF7 68                  PLA                  ;bit 6: back to the depth
+0800   CCF8 85 F9               STA     DEPTH        ;of the last branch point
+0801   CCFA 90 03       LOOK2   BCC     LOOK3
+0802   CCFC A5 F9               LDA     DEPTH        ;bit 7: push this depth
+0803   CCFE 48                  PHA
+0804   CCFF E4 F9       LOOK3   CPX     DEPTH        ;compare with characters matched
+0805   CD01 90 1A               BCC     LOOKNX       ;table deeper: skip
+0806   CD03 D0 3E               BNE     INSAFT       ;table above the match: insert
+0807   CD05 20 AF CD            JSR     SAVTBL
+0808   CD08 B1 F6               LDA     (TBLPTR),Y
+0809   CD0A 29 3F               AND     #$3F
+0810   CD0C C5 FB               CMP     CHR6         ;compare 6 bit characters
+0811   CD0E 90 0D               BCC     LOOKNX       ;table smaller: go on
+0812   CD10 D0 27               BNE     INSBEF       ;table greater: insert before
+0813   CD12 20 96 CD            JSR     NXTNAM       ;next name character
+0814   CD15 B0 1A               BCS     LOOKEN       ;name ends
+0815   CD17 A9 00               LDA     #$00
+0816   CD19 85 F4               STA     SAVPTR
+0817   CD1B 85 F5               STA     SAVPTR+1
+0818   CD1D 20 24 CB    LOOKNX  JSR     DECPTR
+0819   CD20 0A                  ASL     A
+0820   CD21 0A                  ASL     A            ;bit 6 -> C, bit 5 -> N
+0821   CD22 90 CC               BCC     LOOKLP       ;name character: go on
+0822   CD24 10 03               BPL     LOOKSK       ;OPTAB type: skip 1 byte
+0823   CD26 4C 42 C9            JMP     SKPSYM       ;symbol type: skip value
+0824   CD29 20 24 CB    LOOKSK  JSR     DECPTR
+0825   CD2C 20 24 CB    LOOKS1  JSR     DECPTR
+0826   CD2F D0 BF               BNE     LOOKLP
+0827   CD31 20 24 CB    LOOKEN  JSR     DECPTR
+0828   CD34 0A                  ASL     A            ;type byte follows?
+0829   CD35 10 31               BPL     INSTYP       ;no: name is a prefix, insert
+0830   CD37 30 49               BMI     FOUND        ;yes: found
+0831   CD39 20 AF CD    INSBEF  JSR     SAVTBL       ;insert before this character
+0832   CD3C A9 40               LDA     #$40
+0833   CD3E 85 E4               STA     MARK
+0834   CD40 0A                  ASL     A
+0835   CD41 D0 0B               BNE     INSFLG
+0836   CD43 A5 F4       INSAFT  LDA     SAVPTR       ;insert after the subtree
+0837   CD45 05 F5               ORA     SAVPTR+1
+0838   CD47 F0 11               BEQ     INSNAM
+0839   CD49 A9 80               LDA     #$80
+0840   CD4B 85 E4               STA     MARK
+0841   CD4D 4A                  LSR     A
+0842   CD4E 11 F4       INSFLG  ORA     (SAVPTR),Y
+0843   CD50 29 C0               AND     #$C0
+0844   CD52 85 FA               STA     FLAGS
+0845   CD54 B1 F4               LDA     (SAVPTR),Y
+0846   CD56 05 E4               ORA     MARK         ;mark the old character
+0847   CD58 91 F4               STA     (SAVPTR),Y
+0848   CD5A A5 FB       INSNAM  LDA     CHR6         ;flags on the first new character
+0849   CD5C 05 FA               ORA     FLAGS
+0850   CD5E 85 FB               STA     CHR6
+0851   CD60 20 05 CB    INSNM1  JSR     INSBYT       ;insert the rest of the name
+0852   CD63 20 96 CD            JSR     NXTNAM
+0853   CD66 90 F8               BCC     INSNM1
+0854   CD68 A9 EF       INSTYP  LDA     #$EF         ;type: undefined
+0855   CD6A 20 05 CB            JSR     INSBYT
+0856   CD6D A9 00               LDA     #$00         ;empty reference list
+0857   CD6F 20 05 CB            JSR     INSBYT
+0858   CD72 A9 00               LDA     #$00
+0859   CD74 20 05 CB            JSR     INSBYT
+0860   CD77 20 B8 CD            JSR     RESTBL       ;TBLPTR -> new entry
+0861   CD7A A9 00               LDA     #$00
+0862   CD7C 85 F3               STA     VALH
+0863   CD7E A2 0F               LDX     #$0F         ;A = $0F
+0864   CD80 D0 0B               BNE     LOOKRT
+0865   CD82 B1 F6       FOUND   LDA     (TBLPTR),Y   ;type
+0866   CD84 AA                  TAX
+0867   CD85 20 24 CB            JSR     DECPTR
+0868   CD88 85 F3               STA     VALH         ;value hi (OPTAB: base)
+0869   CD8A 20 24 CB            JSR     DECPTR
+0870   CD8D 85 F2       LOOKRT  STA     VALL         ;value lo
+0871   CD8F 8A                  TXA
+0872   CD90 29 1F               AND     #$1F         ;A = type AND $1F
+0873   CD92 A6 F8               LDX     STKSAV
+0874   CD94 9A                  TXS                  ;restore S
+0875   CD95 60                  RTS
+0876   CD96             
+0877   CD96             ;  NXTNAM  X+1, next character, then NAMCHR
+0878   CD96             ;  NAMCHR  C=0 if A is a name character (@, A-Z, . / 0-9 : ; < = >),
+0879   CD96             ;          CHR6 = A AND $3F
+0880   CD96 E8          NXTNAM  INX
+0881   CD97 20 FA CA            JSR     GETCH
+0882   CD9A C9 20       NAMCHR  CMP     #$20
+0883   CD9C 90 0F               BCC     NAMCH2
+0884   CD9E 29 3F               AND     #$3F
+0885   CDA0 85 FB               STA     CHR6
+0886   CDA2 C9 1B               CMP     #$1B
+0887   CDA4 90 06               BCC     NAMCH1
+0888   CDA6 C9 2E               CMP     #$2E
+0889   CDA8 90 03               BCC     NAMCH2
+0890   CDAA C9 3F               CMP     #$3F
+0891   CDAC 60          NAMCH1  RTS
+0892   CDAD 38          NAMCH2  SEC
+0893   CDAE 60                  RTS
+0894   CDAF             
+0895   CDAF             ;  SAVTBL  SAVPTR = TBLPTR
+0896   CDAF             ;  RESTBL  TBLPTR = SAVPTR
+0897   CDAF A5 F6       SAVTBL  LDA     TBLPTR
+0898   CDB1 85 F4               STA     SAVPTR
+0899   CDB3 A5 F7               LDA     TBLPTR+1
+0900   CDB5 85 F5               STA     SAVPTR+1
+0901   CDB7 60                  RTS
+0902   CDB8 A5 F4       RESTBL  LDA     SAVPTR
+0903   CDBA 85 F6               STA     TBLPTR
+0904   CDBC A5 F5               LDA     SAVPTR+1
+0905   CDBE 85 F7               STA     TBLPTR+1
+0906   CDC0 60                  RTS
+0907   CDC1             
+0908   CDC1             ; --------------------------------------------------------------
+0909   CDC1             ;  PREND   (PRSYM) end of the table: CRLF and return
+0910   CDC1             ;  PRSYM   print the symbol table: value and name. Undefined
+0911   CDC1             ;          symbols are not indented and show the address of the
+0912   CDC1             ;          last reference. The name is rebuilt at $0100 (NAMPTR)
+0913   CDC1             ;          and ended with $FF. PC is overwritten.
+0914   CDC1             ; --------------------------------------------------------------
+0915   CDC1 4C 8A 72    PREND   JMP     CRLF         ;end of the table
+0916   CDC4 20 C9 CC    PRSYM   JSR     TOSYM
+0917   CDC7 84 F0               STY     NAMPTR
+0918   CDC9 20 8A 72    PRSYM1  JSR     CRLF
+0919   CDCC A0 00               LDY     #$00
+0920   CDCE 20 24 CB            JSR     DECPTR
+0921   CDD1 B1 F6       PRSYM2  LDA     (TBLPTR),Y
+0922   CDD3 C9 7F               CMP     #$7F         ;end of table?
+0923   CDD5 F0 EA               BEQ     PREND
+0924   CDD7 C9 3F               CMP     #$3F         ;FIX 7: empty table?
+0925   CDD9 F0 E6               BEQ     PREND
+0926   CDDB 29 40       PRSYM3  AND     #$40         ;bit 6: back up to the last
+0927   CDDD F0 07               BEQ     PRSYM5
+0928   CDDF C6 F0       PRSYM4  DEC     NAMPTR       ;branch point (bit 7)
+0929   CDE1 B1 F0               LDA     (NAMPTR),Y
+0930   CDE3 0A                  ASL     A
+0931   CDE4 90 F9               BCC     PRSYM4
+0932   CDE6 B1 F6       PRSYM5  LDA     (TBLPTR),Y
+0933   CDE8 91 F0               STA     (NAMPTR),Y
+0934   CDEA E6 F0               INC     NAMPTR
+0935   CDEC A9 FF               LDA     #$FF
+0936   CDEE 91 F0               STA     (NAMPTR),Y   ;end of name
+0937   CDF0 20 24 CB            JSR     DECPTR
+0938   CDF3 0A                  ASL     A            ;more name characters?
+0939   CDF4 10 DB               BPL     PRSYM2
+0940   CDF6 B1 F6               LDA     (TBLPTR),Y
+0941   CDF8 C9 EF               CMP     #$EF         ;undefined: no indent
+0942   CDFA F0 03               BEQ     PRSYM6
+0943   CDFC 20 74 73            JSR     SPAC2
+0944   CDFF 20 24 CB    PRSYM6  JSR     DECPTR
+0945   CE02 85 EF               STA     PCH
+0946   CE04 20 24 CB            JSR     DECPTR
+0947   CE07 85 EE               STA     PCL
+0948   CE09 20 9A 72            JSR     WROA         ;value
+0949   CE0C A0 02       PRSYM7  LDY     #$02
+0950   CE0E B1 F6               LDA     (TBLPTR),Y
+0951   CE10 A0 00               LDY     #$00
+0952   CE12 20 2F CB            JSR     SKPREF
+0953   CE15 20 74 73            JSR     SPAC2
+0954   CE18             
+0955   CE18             ;  PRNAME  print the name at $0100 (6 bit -> ASCII)
+0956   CE18 84 F0       PRNAME  STY     NAMPTR
+0957   CE1A B1 F0       PRNAM1  LDA     (NAMPTR),Y
+0958   CE1C C9 FF               CMP     #$FF
+0959   CE1E F0 A9               BEQ     PRSYM1
+0960   CE20 29 3F               AND     #$3F
+0961   CE22 C9 1B               CMP     #$1B
+0962   CE24 B0 02               BCS     PRNAM2
+0963   CE26 69 40               ADC     #$40         ;letters
+0964   CE28 20 C6 72    PRNAM2  JSR     WRT
+0965   CE2B E6 F0               INC     NAMPTR
+0966   CE2D D0 EB               BNE     PRNAM1       ;always
+0967   CE2F             
+0968   CE2F             ;  PSEND   .END: print the symbol table, BRK back to DEMON
+0969   CE2F 20 C4 CD    PSEND   JSR     PRSYM
+0970   CE32 00                  BRK
+0971   CE33             
+0972   CE33             ; --------------------------------------------------------------
+0973   CE33             ;  BRAOFS  A/X = target lo/hi; A = target - (PC+1), 'R' when the
+0974   CE33             ;          offset does not fit in a signed byte
+0975   CE33             ; --------------------------------------------------------------
+0976   CE33 18          BRAOFS  CLC
+0977   CE34 E5 EE               SBC     PCL
+0978   CE36 85 E5               STA     CLASS
+0979   CE38 8A                  TXA
+0980   CE39 E5 EF               SBC     PCH
+0981   CE3B AA          BRAOF1  TAX
+0982   CE3C 24 E5               BIT     CLASS
+0983   CE3E 10 01               BPL     BRAOF2
+0984   CE40 E8                  INX
+0985   CE41 8A          BRAOF2  TXA
+0986   CE42 F0 04               BEQ     BRAOF3
+0987   CE44 A2 52               LDX     #$52
+0988   CE46 86 E1               STX     ERRFLG
+0989   CE48 A5 E5       BRAOF3  LDA     CLASS
+0990   CE4A A0 00               LDY     #$00
+0991   CE4C 60                  RTS
+0992   CE4D             
+0993   CE4D             ;  BRANCH  defined: offset to the target, forward: placeholder 0
+0994   CE4D F0 07       BRANCH  BEQ     BRANC1
+0995   CE4F A6 F3               LDX     VALH         ;FIX 4: target
+0996   CE51 A5 F2               LDA     VALL
+0997   CE53 20 33 CE            JSR     BRAOFS
+0998   CE56 4C DE CA    BRANC1  JMP     STOLST
+0999   CE59             
+1000   CE59             ; --------------------------------------------------------------
+1001   CE59             ;  OPBYTS  A = size (1, or 2 if Z=0)
+1002   CE59             ;  STOVAL  store VALL, or for a forward reference store PC in
+1003   CE59             ;          the reference list and a placeholder byte = size
+1004   CE59             ;          (after an implied opcode FWDREF can still be set from
+1005   CE59             ;          the line before; TBLPTR then points into OPTAB and
+1006   CE59             ;          the store does nothing in ROM)
+1007   CE59             ; --------------------------------------------------------------
+1008   CE59 F0 01       OPBYTS  BEQ     OPBYT1
+1009   CE5B E8                  INX
+1010   CE5C 8A          OPBYT1  TXA
+1011   CE5D 48          STOVAL  PHA
+1012   CE5E A5 ED               LDA     FWDREF
+1013   CE60 D0 07               BNE     STOVL1
+1014   CE62 A5 F2               LDA     VALL
+1015   CE64 20 03 CC            JSR     STOBYT
+1016   CE67 68                  PLA
+1017   CE68 60                  RTS
+1018   CE69 20 28 CC    STOVL1  JSR     STOLOC       ;reference address = here
+1019   CE6C 68                  PLA
+1020   CE6D 4C 03 CC            JMP     STOBYT       ;placeholder
+1021   CE70             
+1022   CE70             ; --------------------------------------------------------------
+1023   CE70             ;  DEFRES  define the label at TBLPTR: type $EE, then RESOLV
+1024   CE70             ;  RESOLV  label defined: patch every address in its list.
+1025   CE70             ;          The placeholder byte there gives the kind:
+1026   CE70             ;          0 branch offset, 1 byte, 2 word. The list ends with
+1027   CE70             ;          0,0; then PC becomes the value of the label.
+1028   CE70             ;          (FIX 3: a subroutine now, was JMP OPFLD; it uses
+1029   CE70             ;          LABPTR as patch pointer, was XSAV/CHAR)
+1030   CE70             ; --------------------------------------------------------------
+1031   CE70 A0 02       DEFRES  LDY     #$02
+1032   CE72 A9 EE               LDA     #$EE         ;type = defined
+1033   CE74 91 F6               STA     (TBLPTR),Y
+1034   CE76 88          RESOLV  DEY
+1035   CE77 B1 F6       RESLP   LDA     (TBLPTR),Y   ;reference address hi
+1036   CE79 85 E0               STA     LABPTR+1
+1037   CE7B 88                  DEY
+1038   CE7C B1 F6               LDA     (TBLPTR),Y   ;reference address lo
+1039   CE7E 85 DF               STA     LABPTR
+1040   CE80 05 E0               ORA     LABPTR+1
+1041   CE82 F0 27               BEQ     RESEND       ;end of list
+1042   CE84 B1 DF               LDA     (LABPTR),Y   ;placeholder
+1043   CE86 C9 01               CMP     #$01
+1044   CE88 F0 18               BEQ     RESBYT       ;byte
+1045   CE8A B0 10               BCS     RESWRD       ;word
+1046   CE8C A5 EE               LDA     PCL          ;branch: PC-(ref+1)
+1047   CE8E F1 F6               SBC     (TBLPTR),Y
+1048   CE90 85 E5               STA     CLASS
+1049   CE92 A5 EF               LDA     PCH
+1050   CE94 C8                  INY
+1051   CE95 F1 F6               SBC     (TBLPTR),Y
+1052   CE97 20 3B CE            JSR     BRAOF1       ;range check
+1053   CE9A F0 08               BEQ     RESSTO       ;always (Y = 0)
+1054   CE9C C8          RESWRD  INY
+1055   CE9D A5 EF               LDA     PCH
+1056   CE9F 91 DF               STA     (LABPTR),Y
+1057   CEA1 88                  DEY
+1058   CEA2 A5 EE       RESBYT  LDA     PCL
+1059   CEA4 91 DF       RESSTO  STA     (LABPTR),Y
+1060   CEA6 20 97 C9            JSR     DELREF       ;drop this reference
+1061   CEA9 D0 CC               BNE     RESLP        ;always (Y = 1)
+1062   CEAB 4C 28 CC    RESEND  JMP     STOLOC       ;value = PC
+1063   CEAE             
+1064   CEAE             ; --------------------------------------------------------------
+1065   CEAE             ;  LINEND  end of listing line, then check the free memory
+1066   CEAE             ;          (bottom of symbol table - PC): stop when less than
+1067   CEAE             ;          $17 bytes are free (FIX 2, was BCC: inverted)
+1068   CEAE             ; --------------------------------------------------------------
+1069   CEAE 20 C6 72    LINEND  JSR     WRT
+1070   CEB1 A2 20               LDX     #$20         ;clear error flag
+1071   CEB3 86 E1               STX     ERRFLG
+1072   CEB5 20 C9 CC            JSR     TOSYM        ;from the top of RAM
+1073   CEB8 AA          FNDEND  TAX                  ;find $FF,$FF
+1074   CEB9 20 24 CB            JSR     DECPTR
+1075   CEBC C9 FF               CMP     #$FF
+1076   CEBE D0 F8               BNE     FNDEND
+1077   CEC0 E0 FF               CPX     #$FF
+1078   CEC2 D0 F4               BNE     FNDEND
+1079   CEC4 A5 F6               LDA     TBLPTR       ;free = bottom - PC
+1080   CEC6 E5 EE               SBC     PCL
+1081   CEC8 A8                  TAY
+1082   CEC9 A5 F7               LDA     TBLPTR+1
+1083   CECB E5 EF               SBC     PCH
+1084   CECD 90 06               BCC     MEMFUL       ;PC above table: full
+1085   CECF D0 07               BNE     RDLINE       ;$100 or more free
+1086   CED1 C0 17               CPY     #$17         ;less than $100 free:
+1087   CED3 B0 03               BCS     RDLINE       ;FIX 2: $17 or more: go on
+1088   CED5 4C 2F CE    MEMFUL  JMP     PSEND        ;symbols, BRK
+1089   CED8             
+1090   CED8             ; --------------------------------------------------------------
+1091   CED8             ;  RDLINE  read a source line into the stack page.
+1092   CED8             ;          DC1 starts the reader, DC3 stops it after the line.
+1093   CED8             ;          DEL is ignored, a backslash cancels the line, control
+1094   CED8             ;          characters other than CR are not stored.
+1095   CED8             ; --------------------------------------------------------------
+1096   CED8 A2 FF       RDLINE  LDX     #$FF         ;clear stack = line buffer
+1097   CEDA 9A                  TXS
+1098   CEDB 86 FE               STX     LINPTR       ;line pointer $01FF
+1099   CEDD A9 11               LDA     #$11         ;DC1
+1100   CEDF 20 36 C9            JSR     RDRCTL
+1101   CEE2 20 E9 72    RDCHR   JSR     RDT
+1102   CEE5 C9 7F               CMP     #$7F         ;DEL
+1103   CEE7 F0 F9               BEQ     RDCHR
+1104   CEE9 C9 20               CMP     #$20
+1105   CEEB 90 12               BCC     CTLCH
+1106   CEED C9 5C               CMP     #$5C         ;backslash: cancel line
+1107   CEEF D0 0D               BNE     PUTCH
+1108   CEF1 20 34 C9            JSR     XOFF
+1109   CEF4 A2 7F       CRPAD   LDX     #$7F         ;FIX 8: CRLFX prints X first: DEL
+1110   CEF6 A9 0D               LDA     #$0D         ;CR, then NEWLIN
+1111   CEF8 20 8E 72            JSR     CRLFX
+1112   CEFB 4C 1F C9            JMP     NEWLIN
+1113   CEFE 48          PUTCH   PHA                  ;store character
+1114   CEFF C9 0D       CTLCH   CMP     #$0D         ;CR?
+1115   CF01 D0 DF               BNE     RDCHR
+1116   CF03 48                  PHA                  ;store CR
+1117   CF04 20 34 C9            JSR     XOFF
+1118   CF07 4C 54 C9            JMP     DOLINE       ;assemble it
+1119   CF0A             
+1120   CF0A             ;       no free space left
+1121   CF0A             
+1122   CF0A             ; --------------------------------------------------------------
+1123   CF0A             ;  OPTAB   mnemonic table, same format as the symbol table,
+1124   CF0A             ;          searched from $D000 downward. Entry: name (shared
+1125   CF0A             ;          prefix left out), $C0+class, base opcode; the bytes
+1126   CF0A             ;          of an entry are read from right to left. (LOOKUP
+1127   CF0A             ;          tries to insert unknown mnemonics, INSBYT skips that,
+1128   CF0A             ;          see FIX 9.)
+1129   CF0A             ; --------------------------------------------------------------
+1130   CF0A FF FF       OPTEND  .BYTE   $FF,$FF      ;end of table (searched downward)
+1131   CF0C 00 D8 04 12         .BYTE   $00,$D8,$04,$12,$0F,$57 ;.WORD $18 pseudo op
+1131   CF10 0F 57
+1132   CF12 00 DD 13 05         .BYTE   $00,$DD,$13,$05,$D2 ;.RES  $1D pseudo op
+1132   CF16 D2
+1133   CF17 00 DC 07 12         .BYTE   $00,$DC,$07,$12,$CF ;.ORG  $1C pseudo op
+1133   CF1B CF
+1134   CF1C 00 D7 04 0E         .BYTE   $00,$D7,$04,$0E,$C5 ;.END  $17 pseudo op
+1134   CF20 C5
+1135   CF21 00 D9 05 14         .BYTE   $00,$D9,$05,$14,$19,$82,$EE ;.BYTE $19 pseudo op
+1135   CF25 19 82 EE
+1136   CF28 98 DE 01 59         .BYTE   $98,$DE,$01,$59 ;TYA   $1E implied, $98
+1137   CF2C 9A DE 53            .BYTE   $9A,$DE,$53  ;TXS   $1E implied, $9A
+1138   CF2F 8A DE 81 D8         .BYTE   $8A,$DE,$81,$D8 ;TXA   $1E implied, $8A
+1139   CF33 BA DE 18 D3         .BYTE   $BA,$DE,$18,$D3 ;TSX   $1E implied, $BA
+1140   CF37 A8 DE 59            .BYTE   $A8,$DE,$59  ;TAY   $1E implied, $A8
+1141   CF3A AA DE 98 81         .BYTE   $AA,$DE,$98,$81,$D4 ;TAX   $1E implied, $AA
+1141   CF3E D4
+1142   CF3F 80 CC 59            .BYTE   $80,$CC,$59  ;STY   $0C STY, $80
+1143   CF42 82 CA D8            .BYTE   $82,$CA,$D8  ;STX   $0A STX, $82
+1144   CF45 81 CB 81 54         .BYTE   $81,$CB,$81,$54 ;STA   $0B STA, $81
+1145   CF49 78 DE 49            .BYTE   $78,$DE,$49  ;SEI   $1E implied, $78
+1146   CF4C F8 DE C4            .BYTE   $F8,$DE,$C4  ;SED   $1E implied, $F8
+1147   CF4F 38 DE 83 C5         .BYTE   $38,$DE,$83,$C5 ;SEC   $1E implied, $38
+1148   CF53 E1 C1 03 82         .BYTE   $E1,$C1,$03,$82,$D3 ;SBC   $01 ALU group, $E1
+1148   CF57 D3
+1149   CF58 60 DE 53            .BYTE   $60,$DE,$53  ;RTS   $1E implied, $60
+1150   CF5B 40 DE 89 54         .BYTE   $40,$DE,$89,$54 ;RTI   $1E implied, $40
+1151   CF5F 62 C2 52            .BYTE   $62,$C2,$52  ;ROR   $02 shift group, $62
+1152   CF62 22 C2 8C 8F         .BYTE   $22,$C2,$8C,$8F,$D2 ;ROL   $02 shift group, $22
+1152   CF66 D2
+1153   CF67 28 DE 50            .BYTE   $28,$DE,$50  ;PLP   $1E implied, $28
+1154   CF6A 68 DE 81 4C         .BYTE   $68,$DE,$81,$4C ;PLA   $1E implied, $68
+1155   CF6E 08 DE 50            .BYTE   $08,$DE,$50  ;PHP   $1E implied, $08
+1156   CF71 48 DE 81 88         .BYTE   $48,$DE,$81,$88,$D0 ;PHA   $1E implied, $48
+1156   CF75 D0
+1157   CF76 01 C1 01 12         .BYTE   $01,$C1,$01,$12,$CF ;ORA   $01 ALU group, $01
+1157   CF7A CF
+1158   CF7B EA DE 10 0F         .BYTE   $EA,$DE,$10,$0F,$CE ;NOP   $1E implied, $EA
+1158   CF7F CE
+1159   CF80 42 C2 12 53         .BYTE   $42,$C2,$12,$53 ;LSR   $02 shift group, $42
+1160   CF84 A0 C4 59            .BYTE   $A0,$C4,$59  ;LDY   $04 LDY, $A0
+1161   CF87 A2 C9 D8            .BYTE   $A2,$C9,$D8  ;LDX   $09 LDX, $A2
+1162   CF8A A1 C1 81 84         .BYTE   $A1,$C1,$81,$84,$CC ;LDA   $01 ALU group, $A1
+1162   CF8E CC
+1163   CF8F 14 C8 12 53         .BYTE   $14,$C8,$12,$53 ;JSR   $08 JSR, $14
+1164   CF93 40 C7 10 8D         .BYTE   $40,$C7,$10,$8D,$CA ;JMP   $07 JMP, $40
+1164   CF97 CA
+1165   CF98 C8 DE 59            .BYTE   $C8,$DE,$59  ;INY   $1E implied, $C8
+1166   CF9B E8 DE D8            .BYTE   $E8,$DE,$D8  ;INX   $1E implied, $E8
+1167   CF9E E2 C6 83 0E         .BYTE   $E2,$C6,$83,$0E,$C9 ;INC   $06 DEC/INC, $E2
+1167   CFA2 C9
+1168   CFA3 41 C1 12 0F         .BYTE   $41,$C1,$12,$0F,$C5 ;EOR   $01 ALU group, $41
+1168   CFA7 C5
+1169   CFA8 88 DE 59            .BYTE   $88,$DE,$59  ;DEY   $1E implied, $88
+1170   CFAB CA DE D8            .BYTE   $CA,$DE,$D8  ;DEX   $1E implied, $CA
+1171   CFAE C2 C6 83 05         .BYTE   $C2,$C6,$83,$05,$C4 ;DEC   $06 DEC/INC, $C2
+1171   CFB2 C4
+1172   CFB3 C0 C5 59            .BYTE   $C0,$C5,$59  ;CPY   $05 CPX/CPY, $C0
+1173   CFB6 E0 C5 98 50         .BYTE   $E0,$C5,$98,$50 ;CPX   $05 CPX/CPY, $E0
+1174   CFBA C1 C1 10 CD         .BYTE   $C1,$C1,$10,$CD ;CMP   $01 ALU group, $C1
+1175   CFBE B8 DE 56            .BYTE   $B8,$DE,$56  ;CLV   $1E implied, $B8
+1176   CFC1 58 DE C9            .BYTE   $58,$DE,$C9  ;CLI   $1E implied, $58
+1177   CFC4 D8 DE C4            .BYTE   $D8,$DE,$C4  ;CLD   $1E implied, $D8
+1178   CFC7 18 DE 83 8C         .BYTE   $18,$DE,$83,$8C,$C3 ;CLC   $1E implied, $18
+1178   CFCB C3
+1179   CFCC 70 DA 53            .BYTE   $70,$DA,$53  ;BVS   $1A branch, $70
+1180   CFCF 50 DA 83 56         .BYTE   $50,$DA,$83,$56 ;BVC   $1A branch, $50
+1181   CFD3 00 DE 0B D2         .BYTE   $00,$DE,$0B,$D2 ;BRK   $1E implied, $00
+1182   CFD7 10 DA 0C D0         .BYTE   $10,$DA,$0C,$D0 ;BPL   $1A branch, $10
+1183   CFDB D0 DA 05 CE         .BYTE   $D0,$DA,$05,$CE ;BNE   $1A branch, $D0
+1184   CFDF 30 DA 09 CD         .BYTE   $30,$DA,$09,$CD ;BMI   $1A branch, $30
+1185   CFE3 20 C3 14 C9         .BYTE   $20,$C3,$14,$C9 ;BIT   $03 BIT, $20
+1186   CFE7 F0 DA 11 C5         .BYTE   $F0,$DA,$11,$C5 ;BEQ   $1A branch, $F0
+1187   CFEB B0 DA 53            .BYTE   $B0,$DA,$53  ;BCS   $1A branch, $B0
+1188   CFEE 90 DA 83 83         .BYTE   $90,$DA,$83,$83,$C2 ;BCC   $1A branch, $90
+1188   CFF2 C2
+1189   CFF3 02 C2 0C 53         .BYTE   $02,$C2,$0C,$53 ;ASL   $02 shift group, $02
+1190   CFF7 21 C1 04 CE         .BYTE   $21,$C1,$04,$CE ;AND   $01 ALU group, $21
+1191   CFFB 61 C1 03 84         .BYTE   $61,$C1,$03,$84,$81 ;ADC   $01 ALU group, $61
+1191   CFFF 81
+1192   D000                     .END
+
+ptasm: Number of errors = 0
+
+Label        Value      Label        Value      Label        Value
+------------------      ------------------      ------------------
+ADDREF        CC22      ADDRF1        CC34      ADDRF2        CC36
+BADOPC        CAB3      BRANC1        CE56      BRANCH        CE4D
+BRAOF1        CE3B      BRAOF2        CE41      BRAOF3        CE48
+BRAOFS        CE33      BYTCNT        00E2      CADD          727C
+CHAR          00FD      CHR6          00FB      CLASS         00E5
+CRLF          728A      CRLFX         728E      CRPAD         CEF4
+CTLCH         CEFF      DECLP         CC72      DECPT1        CB2A
+DECPTR        CB24      DECVAL        CC6E      DEFLAB        C973
+DEFLB0        C984      DEFLB1        C990      DEFRES        CE70
+DELB1         C9A5      DELB2         C9AC      DELB3         C9B7
+DELBYT        C99A      DELREF        C997      DEPTH         00F9
+DISPAT        C9E4      DOLINE        C954      ENDLIN        C994
+ERRFLG        00E1      ERRS          CA1F      FIXOP1        CAA9
+FIXOP2        CABD      FIXOPC        CAA5      FLAGS         00FA
+FNDEND        CEB8      FOUND         CD82      FWDREF        00ED
+GETCH         CAFA      GETCH1        CB04      GETVAL        CC4A
+GOODOP        CAB8      HEXDIG        CC97      HEXLP         CC85
+HEXVAL        CC81      INCTMP        7397      INSAFT        CD43
+INSB1         CB0C      INSBEF        CD39      INSBYT        CB05
+INSFLG        CD4E      INSNAM        CD5A      INSNM1        CD60
+INSTYP        CD68      ISDIG         CCA2      ISDIG0        CC9E
+ISDIG1        CCAD      ISEOL         CAF3      ISEOL1        CAF9
+LABEOL        C964      LABPTR        00DF      LINEND        CEAE
+LINPTR        00FE      LOOK1         CCDF      LOOK2         CCFA
+LOOK3         CCFF      LOOKEN        CD31      LOOKLP        CCF0
+LOOKNX        CD1D      LOOKRT        CD8D      LOOKS1        CD2C
+LOOKSK        CD29      LOOKUP        CCD5      MARK          00E4
+MEMFUL        CED5      MEMSIZ        C8E2      MKOPC         CA83
+MKOPC1        CA8C      MLAB          C97B      MODBIT        CA9B
+MODOFS        CB68      MODOK         CB50      MPB           6E02
+MULAD1        CCB6      MULADD        CCAF      NAMCH1        CDAC
+NAMCH2        CDAD      NAMCHR        CD9A      NAMPTR        00F0
+NEWLIN        C91F      NXTNAM        CD96      OPBYT1        CE5C
+OPBYTS        CE59      OPCODE        00E6      OPERND        C9FD
+OPFLD         C9BD      OPFLD1        C9C0      OPFLD2        C9D1
+OPND2         CA0F      OPND3         CA25      OPND5         CA46
+OPND6         CA57      OPNDAB        CA82      OPNDZA        CA72
+OPTEND        CF0A      PADLIN        CAE1      PADLN1        CAE7
+PCH           00EF      PCL           00EE      PREND         CDC1
+PRNAM1        CE1A      PRNAM2        CE28      PRNAME        CE18
+PRSYM         CDC4      PRSYM1        CDC9      PRSYM2        CDD1
+PRSYM3        CDDB      PRSYM4        CDDF      PRSYM5        CDE6
+PRSYM6        CDFF      PRSYM7        CE0C      PSBRAN        CC11
+PSBYT1        CBE9      PSBYT2        CBFD      PSBYTE        CBD7
+PSDONE        CBD1      PSEND         CE2F      PSEQU         CB74
+PSIMPL        CBE5      PSORG         CBB0      PSRES         CB9D
+PSSTR         CBF0      PSSTR1        CBF3      PSVEC         CB40
+PSWORD        CBBE      PUTCH         CEFE      QUOTE         CC6B
+RAMPTR        00D0      RAP           C900      RDCHR         CEE2
+RDLINE        CED8      RDRCTL        C936      RDT           72E9
+RESBYT        CEA2      RESEND        CEAB      RESLP         CE77
+RESOLV        CE76      RESSTO        CEA4      RESTBL        CDB8
+RESWRD        CE9C      RTS1          CC49      SAVPTR        00F4
+SAVTBL        CDAF      SKIPSP        CAEE      SKPREF        CB2F
+SKPRF1        CB33      SKPRF2        CB3F      SKPSYM        C942
+SPAC2         7374      SPACE         7377      SPACES        C921
+STKSAV        00F8      STOBYT        CC03      STOLC1        CC2A
+STOLOC        CC28      STOLST        CADE      STOPC         CAC0
+STOPC1        CAD1      STOVAL        CE5D      STOVL1        CE69
+SYMLUK        CCD2      SYMTOP        00D1      TBLPTR        00F6
+TEMP          00DD      TMP0          00EE      TMP4          00F2
+TOSYM         CCC9      TYPSAV        00DE      VALEND        CC68
+VALH          00F3      VALL          00F2      VALUE         CC4D
+WROA          729A      WROB          72B1      WRT           72C6
+XOFF          C934      XSAV          00FC      ZTMP          70D9
