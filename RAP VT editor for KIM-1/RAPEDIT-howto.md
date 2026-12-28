@@ -2,6 +2,9 @@
 
 Write, assemble and run 6502 programs on the KIM-1 itself. RAPEDIT is a full screen editor (KIMEDIT) and a one-pass assembler, the Resident Assembler Program (RAP) of the JOLT computer, adapted to the KIM-1.
 
+[![Watch the video](https://img.youtube.com/vi/2j31Yd3E4R8/hqdefault.jpg)](https://youtu.be/6Weqvj0oDfQ)  
+Click on the image above to watch a demo on youtube. 
+
 ## What you need
 
 - A KIM-1, clone or the KIM-1 Simulator, with RAM from `$2000` to `$DFFF`
