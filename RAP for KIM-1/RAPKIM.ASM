@@ -64,6 +64,8 @@
 ;  8 A label alone on a line: no more '00 U' and stray character.
 ;  9 LABEL =5 (no space after =) works. It gave 'U' and left the
 ;    label half defined, which garbled the symbol table.
+;  10 .BYTE 'TEXT',0 stores the 0: everything after a string was
+;    ignored.
 ;  Still as in the original: forward referenced zero page labels
 ;  assemble as absolute.
 ;
@@ -89,7 +91,7 @@
 ;  Do not use $AD-$D3 in page zero for data that must be there
 ;  during assembly. Programs can start at $0200 or behind RAP.
 ;
-;  Build: ptasm -65 -b rapkim.asm rapkim.bin
+;  Build: ptasm -65 -x3 -g1 -s -l "RAPKIM.ASM" "RAPKIM.pap"  "RAPKIM.lst" "RAPKIM.sym"
 ;
 ;*****************************************************************
 ;
@@ -299,8 +301,7 @@ DISPAT  STA     CLASS        ;class
         TAX
         LDA     PSVEC,X
         STA     CLASS
-        INX
-        LDA     PSVEC,X
+        LDA     PSVEC+1,X
         STA     OPCODE
         JMP     (CLASS)      ;to PSxxxx handler
 
@@ -612,21 +613,27 @@ PSBYTE  JSR     SKIPSP
         BEQ     PSSTR1
         JSR     VALUE
         LDA     #$01         ;size 1
-        JMP     PSBYT1
+        BNE     PSBYT1       ;always
 PSIMPL  LDA     #$00         ;KIM: no forward reference left
         STA     FWDREF       ;from the line before
         LDA     VALH         ;opcode
         STA     VALL
 PSBYT1  JSR     STOVAL       ;store
         LDA     CHAR
-PSBYT2  CMP     #$2C         ;','
-        BEQ     PSBYTE
-        BNE     PSDONE
+        BNE     PSBYT2       ;always
 PSSTR   JSR     STOBYT       ;store string character
 PSSTR1  JSR     GETCH        ;next character
+        CMP     #$0D         ;KIM: no closing quote: 'S'
+        BEQ     PSSTR2
         CMP     #$27         ;closing quote?
         BNE     PSSTR
-        BEQ     PSBYT2       ;next item
+        JSR     GETCH        ;FIX 10: character behind it, was
+PSBYT2  CMP     #$2C         ;missing. ',': next item
+        BEQ     PSBYTE
+        BNE     PSDONE
+PSSTR2  LDA     #$53
+        STA     ERRFLG
+        BNE     PSDONE       ;always
 
 ; --------------------------------------------------------------
 ;  STOBYT  store A at PC, PC = PC+1, list it if still room
@@ -772,9 +779,8 @@ MULAD1  CLC
 ;  SYMLUK  look up / insert the name at the line pointer in the
 ;          symbol table, then LOOKUP
 ; --------------------------------------------------------------
-TOSYM   LDA     #$00
-        TAY
-        STA     TBLPTR
+TOSYM   LDY     #$00
+        STY     TBLPTR
         LDA     SYMTOP
         STA     TBLPTR+1
         RTS
@@ -841,10 +847,6 @@ LOOKEN  JSR     DECPTR
         ASL     A            ;type byte follows?
         BPL     INSPRE       ;no: name is a prefix, insert
         BMI     FOUND        ;yes: found
-NOTFND  LDA     #$00         ;KIM: unknown opcode
-        STA     VALH
-        LDX     #$0F         ;A = $0F
-        BNE     LOOKRT
 INSPRE  LDA     NOINS        ;KIM
         BNE     NOTFND
         BEQ     INSTYP
@@ -882,7 +884,7 @@ INSTYP  LDA     #$EF         ;type: undefined
         LDA     #$00
         JSR     INSBYT
         JSR     RESTBL       ;TBLPTR -> new entry
-        LDA     #$00
+NOTFND  LDA     #$00         ;KIM: also for an unknown opcode
         STA     VALH
         LDX     #$0F         ;A = $0F
         BNE     LOOKRT
@@ -1261,7 +1263,7 @@ MEMS1   INC     SYMTOP
         BNE     MEMS2        ;no RAM
         TXA
         STA     (RAMPTR),Y   ;restore it
-        JMP     MEMS1
+        BCS     MEMS1        ;always (CMP)
 MEMS2   RTS
 
 ; --------------------------------------------------------------
